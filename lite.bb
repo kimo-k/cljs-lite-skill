@@ -162,6 +162,145 @@
     (let [end (.indexOf html "</script>" start)]
       (read-string (subs html (+ start (count tag)) end)))))
 
+;; ---- LSP helpers ----
+
+(defn lsp-encode [obj]
+  (let [body  (json/generate-string obj)
+        bytes (.getBytes body "UTF-8")]
+    (str "Content-Length: " (count bytes) "\r\n\r\n" body)))
+
+(defn lsp-read-msg [^java.io.BufferedReader rdr]
+  (loop [len nil]
+    (let [line (.readLine rdr)]
+      (cond
+        (nil? line) nil
+        (str/blank? line)
+        (when len
+          (let [buf (char-array len)]
+            (.read rdr buf 0 len)
+            (json/parse-string (String. buf) true)))
+        (str/starts-with? (str/lower-case line) "content-length:")
+        (recur (Integer/parseInt (str/trim (second (str/split line #":" 2)))))
+        :else (recur len)))))
+
+(defn lsp-drain-until [rdr pred]
+  (loop []
+    (let [r (lsp-read-msg rdr)]
+      (cond (nil? r) nil
+            (pred r) r
+            :else    (recur)))))
+
+(defn with-lsp-client [js-path f]
+  (let [abs-js   (str (fs/absolutize js-path))
+        file-uri (str "file://" abs-js)
+        root-uri (str "file://" (str (fs/parent (fs/absolutize js-path))))
+        p        (proc/process ["typescript-language-server" "--stdio"]
+                               {:err :discard})
+        rdr      (java.io.BufferedReader.
+                   (java.io.InputStreamReader. (:out p)))
+        out-s    (:in p)
+        next-id  (atom 0)
+        send!    (fn [obj]
+                   (let [msg (.getBytes (lsp-encode obj) "UTF-8")]
+                     (.write out-s msg)
+                     (.flush out-s)))
+        req!     (fn [method params]
+                   (let [id (swap! next-id inc)]
+                     (send! {:jsonrpc "2.0" :id id :method method :params params})
+                     id))
+        drain!   (partial lsp-drain-until rdr)]
+    (try
+      (let [init-id (req! "initialize"
+                          {:processId    0
+                           :rootUri      root-uri
+                           :capabilities {:workspace {:symbol {:dynamicRegistration true}}}
+                           :initializationOptions {}})]
+        (drain! #(= (:id %) init-id))
+        (send! {:jsonrpc "2.0" :method "initialized" :params {}})
+        (send! {:jsonrpc "2.0" :method "textDocument/didOpen"
+                :params {:textDocument {:uri        file-uri
+                                        :languageId "javascript"
+                                        :version    1
+                                        :text       (slurp abs-js)}}})
+        (Thread/sleep 2000)
+        (f {:req! req! :drain! drain! :uri file-uri}))
+      (finally
+        (.destroy ^Process (:proc p))))))
+
+(defn diag-js-path [label]
+  (let [{:keys [diag]} (get-slots label)
+        js-path (first (fs/glob (str ".cljs-lite-skill/" diag) "*.js"))]
+    (when-not js-path
+      (println (str "No artifact in diag slot '" diag "' — run 'build' first."))
+      (System/exit 1))
+    (str js-path)))
+
+(defn lsp-sym! [label query]
+  (println (str "workspace/symbol " (pr-str query) " [" label "] …"))
+  (with-lsp-client (diag-js-path label)
+    (fn [{:keys [req! drain! uri]}]
+      (let [id  (req! "workspace/symbol" {:query query})
+            res (drain! #(= (:id %) id))
+            syms (or (:result res) [])]
+        (if (empty? syms)
+          (println "No symbols found.")
+          (doseq [sym syms]
+            (let [start (get-in sym [:location :range :start])]
+              (println (format "  line=%-5d char=%-5d %s"
+                               (inc (:line start 0))
+                               (inc (:character start 0))
+                               (:name sym))))))))))
+
+(defn lsp-trace! [label query]
+  (println (str "Tracing callers of " (pr-str query) " [" label "] …\n"))
+  (with-lsp-client (diag-js-path label)
+    (fn [{:keys [req! drain! uri]}]
+      (let [sym-id (req! "workspace/symbol" {:query query})
+            syms   (or (:result (drain! #(= (:id %) sym-id))) [])
+            match  (first (filter #(= (:name %) query) syms))]
+        (if-not match
+          (println (str "Symbol not found: " query))
+          (let [start  (get-in match [:location :range :start])
+                ch-id  (req! "textDocument/prepareCallHierarchy"
+                             {:textDocument {:uri uri}
+                              :position     {:line       (:line start 0)
+                                             :character  (:character start 0)}})
+                items  (or (:result (drain! #(= (:id %) ch-id))) [])]
+            (if (empty? items)
+              (println "No call hierarchy found at symbol position.")
+              (letfn [(indent [d] (str/join "" (repeat (* d 2) " ")))
+                      (walk [item depth visited]
+                        (let [sel (get-in item [:selectionRange :start])
+                              key [(:line sel 0) (:character sel 0)]]
+                          (println (str (indent depth) (:name item)
+                                        "  (line=" (inc (:line sel 0)) ")"))
+                          (when (and (not (visited key)) (< depth 8))
+                            (let [ic-id (req! "callHierarchy/incomingCalls" {:item item})
+                                  calls (or (:result (drain! #(= (:id %) ic-id))) [])]
+                              (if (empty? calls)
+                                (println (str (indent (inc depth)) "↑ [entry point]"))
+                                (doseq [{:keys [from]} calls]
+                                  (walk from (inc depth) (conj visited key))))))))]
+                (walk (first items) 0 #{})))))))))
+
+(defn lsp-refs! [label line char]
+  (println (str "textDocument/references line=" line " char=" char " [" label "] …"))
+  (with-lsp-client (diag-js-path label)
+    (fn [{:keys [req! drain! uri]}]
+      (let [id  (req! "textDocument/references"
+                      {:textDocument {:uri uri}
+                       :position     {:line (dec line) :character (dec char)}
+                       :context      {:includeDeclaration false}})
+            res (drain! #(= (:id %) id))
+            refs (or (:result res) [])]
+        (if (empty? refs)
+          (println "No references found.")
+          (doseq [ref refs]
+            (let [start (get-in ref [:range :start])]
+              (println (format "  line=%-5d char=%d"
+                               (inc (:line start 0))
+                               (inc (:character start 0)))))))))))
+
 ;; ---- commands ----
 
 (defn check-path [tool]
@@ -399,10 +538,30 @@
     "check"    (check! (or (first args) "advanced"))
     "diff"     (diff! (first args) (second args))
     "report"   (report! (or (first args) "advanced"))
+    "trace"    (let [[query label] args]
+                 (when-not query
+                   (println "Usage: bb lite.bb trace <symbol-name> [label]")
+                   (System/exit 1))
+                 (lsp-trace! (or label "advanced") query))
+    "sym"      (let [[query label] args]
+                 (when-not query
+                   (println "Usage: bb lite.bb sym <query> [label]")
+                   (System/exit 1))
+                 (lsp-sym! (or label "advanced") query))
+    "refs"     (let [[line char label] args]
+                 (when-not (and line char)
+                   (println "Usage: bb lite.bb refs <line> <char> [label]")
+                   (System/exit 1))
+                 (lsp-refs! (or label "advanced")
+                             (Integer/parseInt line)
+                             (Integer/parseInt char)))
     (println "Usage: bb lite.bb <command> [args...]
   validate                                   list available browser builds
   clean                                      remove all slots (.cljs-lite-skill/)
   build <label> <build> [--exp <n>] [cmd…]  compile measure + diagnostic slots
   check [label]                              analyze diagnostic slot for label (default: advanced)
   diff  <a> <b>                              compare two labels in current experiment
-  report [label]                             post-DCE bytes per source (default: advanced)")))
+  report [label]                             post-DCE bytes per source (default: advanced)
+  sym   <query> [label]                      workspace/symbol filtered by query string
+  refs  <line> <char> [label]               textDocument/references at position
+  trace <symbol-name> [label]               walk incomingCalls chain to entry points")))

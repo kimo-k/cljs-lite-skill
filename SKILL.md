@@ -109,6 +109,53 @@ bb lite.bb diff before after
 - measure slots (`before-<n>`, `after-<n>`) for accurate brotli size delta
 - diagnostic slots (`diag-before-<n>`, `diag-after-<n>`) for leaked types, banned functions, name count delta
 
+### Step 2d — Deep inspection with TypeScript LSP
+
+When `check` reports a leaked type or banned function and you can't tell from source-scanning
+what's calling it, use the TypeScript LSP to trace the call chain directly inside the diag
+artifact. This is more precise than grep for minified JS — it understands the symbol graph.
+
+**Setup:** install the TypeScript LSP plugin from
+`https://github.com/anthropics/claude-plugins-official/tree/main/plugins/typescript-lsp`
+and reload plugins (`/reload-plugins`). The LSP tool then becomes available in the session.
+The plugin works on JS files with no `tsconfig.json` required — the diag artifact is valid
+enough for it to index.
+
+**Workflow:**
+
+1. **Find the symbol and its exact position** — `workspaceSymbol` accepts a query string
+   that filters by name, and the response includes a full `Location` with `range.start`
+   (line + character). Pass the exact mangled name as the query:
+   ```
+   LSP workspaceSymbol query: "$cljs$core$ChunkedCons$"
+   → response.location.range.start = { line: N, character: M }
+   ```
+   Both line and character are **1-based** as returned. No grep, no hover-probing needed.
+
+2. **Find all references:**
+   ```
+   LSP findReferences at (line N, char M)
+   ```
+   Returns every location that references the symbol — definitions, prototype assignments,
+   and actual call sites.
+
+3. **Identify call sites** — prototype assignments (`.prototype.foo =`) and the definition
+   itself aren't useful. Focus on references that look like constructor calls or invocations.
+   Use `hover` on each candidate to get the enclosing function pseudo-name, which maps
+   back to ClojureScript source (e.g. `nexus$core$execute$$` → `nexus.core/execute`).
+
+4. **Trace upward** — use `findReferences` on the enclosing function name, continuing up
+   the call chain until you reach a recognizable namespace.
+
+**Key subtleties:**
+- All line/character numbers are **1-based** — both what `workspaceSymbol` reports and what
+  the LSP tool accepts.
+- `findReferences` on a local function defined inside another function only finds references
+  within its own closure; if it only self-references (recursive), the caller is the
+  enclosing function — use `hover` on nearby earlier positions to identify it.
+
+---
+
 ### Step 3 — Fix
 
 Apply replacements from the tables below. Rebuild and re-check until the report shows
