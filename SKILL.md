@@ -154,6 +154,23 @@ enough for it to index.
   within its own closure; if it only self-references (recursive), the caller is the
   enclosing function — use `hover` on nearby earlier positions to identify it.
 
+**Using `sym` and `trace` via `lite.bb`:**
+
+`bb lite.bb sym <query> [label]` wraps `workspaceSymbol` against the diag slot. Use it to
+locate a symbol's line/character before calling `refs`. Key gotcha: **use broad queries**.
+`sym "pr_writer"` returns nothing; `sym "pr"` returns all `pr`-prefixed symbols. The
+TypeScript LSP indexes top-level JS names, not sub-string fragments.
+
+`bb lite.bb trace <symbol-name> [label]` follows the call chain from a symbol back to
+userland entry points via the source map. Pass the ClojureScript dotted name
+(`cljs.core/pr-writer`, not the mangled form). Returns empty output when:
+- The symbol has no callers in userland (everything is within core/library code)
+- The path only goes through `[DCE-root]` (the symbol is referenced by a live root, not
+  by any user function)
+
+In those cases, fall back to `sym` + `refs` to manually walk the call graph in the diag
+artifact.
+
 ---
 
 ### Step 3 — Fix

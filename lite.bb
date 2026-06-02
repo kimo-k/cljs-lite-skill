@@ -101,6 +101,12 @@
        (System/exit 1))
      slots)))
 
+(defn parse-label
+  "Parse 'label' or 'label@N' into [label exp-num-or-nil]."
+  [s]
+  (let [[label exp] (str/split s #"@" 2)]
+    [label (when exp (Integer/parseInt exp))]))
+
 ;; ---- helpers ----
 
 (defn size-kb [path]
@@ -169,23 +175,43 @@
         bytes (.getBytes body "UTF-8")]
     (str "Content-Length: " (count bytes) "\r\n\r\n" body)))
 
-(defn lsp-read-msg [^java.io.BufferedReader rdr]
+(defn- read-line-bytes
+  "Read one CRLF-terminated line from InputStream as a String."
+  [^java.io.InputStream is]
+  (let [out (java.io.ByteArrayOutputStream.)]
+    (loop []
+      (let [b (.read is)]
+        (cond
+          (= b -1)  (when (pos? (.size out)) (.toString out "UTF-8"))
+          (= b 13)  (let [b2 (.read is)]  ; \r — consume the following \n
+                      (if (= b2 10)
+                        (.toString out "UTF-8")
+                        (do (.write out b)
+                            (when (not= b2 -1) (.write out b2))
+                            (if (= b2 -1) (.toString out "UTF-8") (recur)))))
+          (= b 10)  (.toString out "UTF-8")  ; bare \n
+          :else     (do (.write out b) (recur)))))))
+
+(defn lsp-read-msg [^java.io.InputStream is]
   (loop [len nil]
-    (let [line (.readLine rdr)]
+    (let [line (read-line-bytes is)]
       (cond
         (nil? line) nil
         (str/blank? line)
         (when len
-          (let [buf (char-array len)]
-            (.read rdr buf 0 len)
-            (json/parse-string (String. buf) true)))
+          (let [buf (byte-array len)]
+            (loop [off 0]
+              (let [n (.read is buf off (- len off))]
+                (when (and (pos? n) (< (+ off n) len))
+                  (recur (+ off n)))))
+            (json/parse-string (String. buf "UTF-8") true)))
         (str/starts-with? (str/lower-case line) "content-length:")
         (recur (Integer/parseInt (str/trim (second (str/split line #":" 2)))))
         :else (recur len)))))
 
-(defn lsp-drain-until [rdr pred]
+(defn lsp-drain-until [is pred]
   (loop []
-    (let [r (lsp-read-msg rdr)]
+    (let [r (lsp-read-msg is)]
       (cond (nil? r) nil
             (pred r) r
             :else    (recur)))))
@@ -196,9 +222,21 @@
         root-uri (str "file://" (str (fs/parent (fs/absolutize js-path))))
         p        (proc/process ["typescript-language-server" "--stdio"]
                                {:err :discard})
-        rdr      (java.io.BufferedReader.
-                   (java.io.InputStreamReader. (:out p)))
+        in-s     (:out p)
         out-s    (:in p)
+        ;; Reader thread: continuously drain server stdout into a queue.
+        ;; Without this, the OS pipe buffer (64KB) fills with diagnostics
+        ;; while we sleep, blocking the server and causing a deadlock.
+        msg-q    (java.util.concurrent.LinkedBlockingQueue.)
+        reader-t (doto (Thread.
+                         (fn []
+                           (try
+                             (loop []
+                               (let [m (lsp-read-msg in-s)]
+                                 (when m (.put msg-q m) (recur))))
+                             (catch Exception _))))
+                   (.setDaemon true)
+                   .start)
         next-id  (atom 0)
         send!    (fn [obj]
                    (let [msg (.getBytes (lsp-encode obj) "UTF-8")]
@@ -208,12 +246,16 @@
                    (let [id (swap! next-id inc)]
                      (send! {:jsonrpc "2.0" :id id :method method :params params})
                      id))
-        drain!   (partial lsp-drain-until rdr)]
+        drain!   (fn [pred]
+                   (loop []
+                     (let [r (.poll msg-q 120 java.util.concurrent.TimeUnit/SECONDS)]
+                       (cond (nil? r) nil (pred r) r :else (recur)))))]
     (try
       (let [init-id (req! "initialize"
                           {:processId    0
                            :rootUri      root-uri
-                           :capabilities {:workspace {:symbol {:dynamicRegistration true}}}
+                           :capabilities {:workspace    {:symbol {:dynamicRegistration true}}
+                                          :textDocument {:documentSymbol {:hierarchicalDocumentSymbolSupport true}}}
                            :initializationOptions {}})]
         (drain! #(= (:id %) init-id))
         (send! {:jsonrpc "2.0" :method "initialized" :params {}})
@@ -222,7 +264,7 @@
                                         :languageId "javascript"
                                         :version    1
                                         :text       (slurp abs-js)}}})
-        (Thread/sleep 2000)
+        (Thread/sleep 3000)
         (f {:req! req! :drain! drain! :uri file-uri}))
       (finally
         (.destroy ^Process (:proc p))))))
@@ -251,37 +293,185 @@
                                (inc (:character start 0))
                                (:name sym))))))))))
 
+
+;; ---- trace helpers ----
+
+(def ^:private vlq-b64 "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+
+(defn- decode-vlq [^String s]
+  (loop [i 0 result [] shift 0 value 0]
+    (if (>= i (.length s))
+      result
+      (let [d    (.indexOf vlq-b64 (int (.charAt s i)))
+            cont (bit-and d 0x20)
+            d    (bit-and d 0x1f)
+            v    (bit-or value (bit-shift-left d shift))]
+        (if (zero? cont)
+          (recur (inc i) (conj result (if (odd? v) (- (bit-shift-right v 1)) (bit-shift-right v 1))) 0 0)
+          (recur (inc i) result (+ shift 5) v))))))
+
+(defn- parse-flat-map [inner ^long line-offset]
+  (let [sources    (vec (get inner "sources" []))
+        names      (vec (get inner "names" []))
+        mappings   (str (get inner "mappings" ""))
+        index      (atom {})
+        src-idx    (atom 0) orig-line (atom 0) orig-col (atom 0) name-state (atom 0)]
+    (loop [line-strs (seq (.split mappings ";" -1)) gen-line 0]
+      (when line-strs
+        (let [line-str (first line-strs)
+              abs-line (+ gen-line 1 line-offset)]
+          (when-not (str/blank? line-str)
+            (loop [segs (seq (.split ^String line-str "," -1)) gen-col 0]
+              (when segs
+                (let [seg (first segs)]
+                  (if (str/blank? seg)
+                    (recur (next segs) gen-col)
+                    (let [f      (decode-vlq seg)
+                          new-gc (+ gen-col (nth f 0 0))]
+                      (when (>= (count f) 4)
+                        (let [si (swap! src-idx   + (nth f 1))
+                              ol (swap! orig-line  + (nth f 2))
+                              _  (swap! orig-col   + (nth f 3))
+                              ns (when (>= (count f) 5) (swap! name-state + (nth f 4)))]
+                          (swap! index update abs-line (fnil conj [])
+                                 [new-gc (get sources si) (inc ol) (when ns (get names ns))])))
+                      (recur (next segs) new-gc)))))))
+          (recur (next line-strs) (inc gen-line)))))
+    (into {} (map (fn [[k v]] [k (sort-by first v)]) @index))))
+
+(defn- load-sourcemap [sm]
+  (if-let [secs (get sm "sections")]
+    (reduce (fn [merged sec]
+              (let [offset  (get-in sec ["offset" "line"] 0)
+                    entries (parse-flat-map (get sec "map") offset)]
+                (merge-with (fn [a b] (sort-by first (concat a b))) merged entries)))
+            {} secs)
+    (parse-flat-map sm 0)))
+
+(defn- sm-lookup [index gen-line gen-col]
+  (when-let [entries (get index gen-line)]
+    (let [best (reduce (fn [best [ec & _ :as e]]
+                         (if (and (<= ec gen-col) (or (nil? best) (> ec (first best)))) e best))
+                       nil entries)]
+      (when best (rest best)))))
+
+(defn- flatten-syms [syms parent]
+  (mapcat (fn [s]
+            (let [start (inc (get-in s [:range :start :line]))
+                  end   (inc (get-in s [:range :end :line]))]
+              (cons [(:name s) parent start end]
+                    (flatten-syms (:children s []) (:name s)))))
+          syms))
+
+(defn- find-enclosing [flat line-num]
+  (let [hits (filter (fn [[n _ s e]] (and (<= s line-num e) (not= n "<function>"))) flat)]
+    (when (seq hits)
+      (first (apply min-key (fn [[_ _ s e]] (- e s)) hits)))))
+
+(defn- build-line-index
+  "Returns an int-array of char offsets where each line starts (0-indexed)."
+  [^String text]
+  (let [out (java.util.ArrayList.)]
+    (.add out (int 0))
+    (loop [i 0]
+      (when (< i (.length text))
+        (when (= (.charAt text i) \newline) (.add out (int (inc i))))
+        (recur (inc i))))
+    (let [arr (int-array (.size out))]
+      (dotimes [i (.size out)] (aset arr i (int (.get out i))))
+      arr)))
+
+(defn- line-at
+  "1-based line number for char offset pos using a precomputed line-start index."
+  ^long [^ints idx ^long pos]
+  (let [n (alength idx)]
+    (loop [lo 0 hi n]
+      (if (= lo (dec hi))
+        (inc lo)
+        (let [mid (quot (+ lo hi) 2)]
+          (if (<= (aget idx mid) pos) (recur mid hi) (recur lo mid)))))))
+
+(defn- trace-col-of ^long [^String text ^long pos]
+  (- pos (.lastIndexOf text "\n" (max 0 (dec pos))) 1))
+
+(def ^:private re-trace-defn     #"^\s*=\s*function")
+(def ^:private re-trace-proto    #"^\$cljs\$core\$I[A-Z].*\$arity\$\d+\$$")
+(def ^:private re-trace-dispatch #"^\$cljs\$core\$_[a-z_]+\$\$$")
+(def ^:private re-trace-generic  #"^\$(G__|args|or__|and__|temp__)")
+(def ^:private trace-core-prefixes ["cljs/" "goog/" "clojure/" "shadow$"])
+
+(defn- trace-userland? [src]
+  (when src
+    (let [s (str/replace src #"^(\.\./)*" "")]
+      (not (some #(str/starts-with? s %) trace-core-prefixes)))))
+
+(defn- trace-terminal? [name]
+  (boolean (or (re-find re-trace-proto name)
+               (re-find re-trace-dispatch name)
+               (re-find re-trace-generic name))))
+
+(defn- trace-def-pos [^String text ^ints lidx sym]
+  (let [pat     (java.util.regex.Pattern/compile (java.util.regex.Pattern/quote sym))
+        matcher (.matcher pat text)
+        tlen    (.length text)]
+    (loop []
+      (when (.find matcher)
+        (let [end   (.end matcher)
+              after (subs text end (min (+ end 20) tlen))]
+          (if (re-find re-trace-defn after)
+            [(line-at lidx (.start matcher)) (trace-col-of text (.start matcher))]
+            (recur)))))))
+
+(defn- do-trace [sym flat ^String text ^ints lidx sm-idx visited depth]
+  (when (and (not (@visited sym)) (<= depth 5))
+    (swap! visited conj sym)
+    (let [pat     (java.util.regex.Pattern/compile (java.util.regex.Pattern/quote sym))
+          matcher (.matcher pat text)
+          tlen    (.length text)
+          callers (atom {})]
+      (while (.find matcher)
+        (let [end   (.end matcher)
+              after (subs text end (min (+ end 20) tlen))]
+          (when-not (re-find re-trace-defn after)
+            (let [ln  (line-at lidx (.start matcher))
+                  enc (find-enclosing flat ln)]
+              (when (not= enc sym)
+                (swap! callers update enc (fnil conj []) ln))))))
+      (let [ind (str/join (repeat (* depth 2) " "))]
+        (doseq [[caller lines] (sort-by (fn [[k _]] [(some? k) k]) @callers)]
+          (if (nil? caller)
+            (println (str ind "[DCE-root]  lines=" lines))
+            (let [pos    (trace-def-pos text lidx caller)
+                  origin (when pos (sm-lookup sm-idx (first pos) (second pos)))
+                  src    (first origin)
+                  ol     (second origin)]
+              (cond
+                (trace-userland? src)
+                (println (str ind caller "  → " src ":" ol "  [USERLAND]"))
+
+                (trace-terminal? caller)
+                (println (str ind caller "  [terminal]  lines=" lines))
+
+                :else
+                (do (println (str ind caller (if src (str "  (" src ":" ol ")") "") "  lines=" lines))
+                    (do-trace caller flat text lidx sm-idx visited (inc depth)))))))))))
+
 (defn lsp-trace! [label query]
-  (println (str "Tracing callers of " (pr-str query) " [" label "] …\n"))
-  (with-lsp-client (diag-js-path label)
-    (fn [{:keys [req! drain! uri]}]
-      (let [sym-id (req! "workspace/symbol" {:query query})
-            syms   (or (:result (drain! #(= (:id %) sym-id))) [])
-            match  (first (filter #(= (:name %) query) syms))]
-        (if-not match
-          (println (str "Symbol not found: " query))
-          (let [start  (get-in match [:location :range :start])
-                ch-id  (req! "textDocument/prepareCallHierarchy"
-                             {:textDocument {:uri uri}
-                              :position     {:line       (:line start 0)
-                                             :character  (:character start 0)}})
-                items  (or (:result (drain! #(= (:id %) ch-id))) [])]
-            (if (empty? items)
-              (println "No call hierarchy found at symbol position.")
-              (letfn [(indent [d] (str/join "" (repeat (* d 2) " ")))
-                      (walk [item depth visited]
-                        (let [sel (get-in item [:selectionRange :start])
-                              key [(:line sel 0) (:character sel 0)]]
-                          (println (str (indent depth) (:name item)
-                                        "  (line=" (inc (:line sel 0)) ")"))
-                          (when (and (not (visited key)) (< depth 8))
-                            (let [ic-id (req! "callHierarchy/incomingCalls" {:item item})
-                                  calls (or (:result (drain! #(= (:id %) ic-id))) [])]
-                              (if (empty? calls)
-                                (println (str (indent (inc depth)) "↑ [entry point]"))
-                                (doseq [{:keys [from]} calls]
-                                  (walk from (inc depth) (conj visited key))))))))]
-                (walk (first items) 0 #{})))))))))
+  (let [js-path (diag-js-path label)
+        sm-path (str js-path ".map")]
+    (when-not (fs/exists? sm-path)
+      (println (str "No source map at " sm-path " — rebuild with :source-map true"))
+      (System/exit 1))
+    (println (str "Tracing userland paths to " (pr-str query) " [" label "] …\n"))
+    (with-lsp-client js-path
+      (fn [{:keys [req! drain! uri]}]
+        (let [ds-id  (req! "textDocument/documentSymbol" {:textDocument {:uri uri}})
+              result (or (:result (drain! #(= (:id %) ds-id))) [])
+              flat   (vec (flatten-syms result nil))
+              text   (slurp js-path)
+              lidx   (build-line-index text)
+              sm-idx (load-sourcemap (json/parse-string (slurp sm-path)))]
+          (do-trace query flat text lidx sm-idx (atom #{}) 0))))))
 
 (defn lsp-refs! [label line char]
   (println (str "textDocument/references line=" line " char=" char " [" label "] …"))
@@ -421,23 +611,34 @@
 
 (defn check! [label]
   (let [{:keys [measure diag]} (get-slots label)
-        n (:latest (read-state))]
+        n      (:latest (read-state))
+        m-data (analyze-slot measure)
+        d-data (analyze-slot diag)]
     (println (str "Experiment " n ": measure=" measure " diag=" diag))
-    (print-check label (analyze-slot diag))))
+    (print-check label (assoc d-data
+                              :js-path  (:js-path m-data)
+                              :br-path  (:br-path m-data)))))
+
+(defn names! [label exp-num]
+  (let [{:keys [diag]} (get-slots label exp-num)
+        {:keys [names]} (analyze-slot diag)]
+    (run! println (sort names))))
 
 (defn diff! [label-a label-b]
   (when-not (and label-a label-b)
-    (println "Usage: bb lite.bb diff <a> <b>")
+    (println "Usage: bb lite.bb diff <a> <b>  (use label@N for cross-experiment, e.g. advanced@4)")
     (System/exit 1))
-  (let [state    (read-state)
+  (let [[label-a exp-a] (parse-label label-a)
+        [label-b exp-b] (parse-label label-b)
+        state    (read-state)
         n        (:latest state)
-        slots-a  (get-slots label-a)
-        slots-b  (get-slots label-b)
+        slots-a  (get-slots label-a exp-a)
+        slots-b  (get-slots label-b exp-b)
         measure-a (analyze-slot (:measure slots-a))
         measure-b (analyze-slot (:measure slots-b))
         diag-a    (analyze-slot (:diag slots-a))
         diag-b    (analyze-slot (:diag slots-b))]
-    (println (str "\n=== diff [exp " n "]: " label-a " → " label-b " ===\n"))
+    (println (str "\n=== diff: " label-a (when exp-a (str "@" exp-a)) " → " label-b (when exp-b (str "@" exp-b)) " ===\n"))
     ;; size from measure slots
     (let [sa (fs/size (:js-path measure-a))
           sb (fs/size (:js-path measure-b))
@@ -480,10 +681,10 @@
           add (set/difference nb na)]
       (println (str "Names: " (count na) " -> " (count nb)
                     " | -" (count rm) " +" (count add)))
-      (when (and (seq rm) (<= (count rm) 20))
+      (when (seq rm)
         (println "  Removed:")
         (run! (fn [n] (println (str "    " n))) (sort rm)))
-      (when (and (seq add) (<= (count add) 20))
+      (when (seq add)
         (println "  Added:")
         (run! (fn [n] (println (str "    " n))) (sort add))))))
 
@@ -537,6 +738,10 @@
                  (build! label build-name exp-num cmd-prefix))
     "check"    (check! (or (first args) "advanced"))
     "diff"     (diff! (first args) (second args))
+    "names"    (let [[label & rest] args
+                     exp-num (when (= "--exp" (first rest))
+                               (Integer/parseInt (second rest)))]
+                 (names! (or label "advanced") exp-num))
     "report"   (report! (or (first args) "advanced"))
     "trace"    (let [[query label] args]
                  (when-not query
@@ -560,8 +765,9 @@
   clean                                      remove all slots (.cljs-lite-skill/)
   build <label> <build> [--exp <n>] [cmd…]  compile measure + diagnostic slots
   check [label]                              analyze diagnostic slot for label (default: advanced)
-  diff  <a> <b>                              compare two labels in current experiment
+  diff  <a> <b>                              compare two labels (use label@N for cross-experiment)
+  names [label] [--exp <n>]                 dump all pseudo-names from diag slot, one per line
   report [label]                             post-DCE bytes per source (default: advanced)
   sym   <query> [label]                      workspace/symbol filtered by query string
   refs  <line> <char> [label]               textDocument/references at position
-  trace <symbol-name> [label]               walk incomingCalls chain to entry points")))
+  trace <symbol-name> [label]               trace callers back to userland CLJS entry points")))
