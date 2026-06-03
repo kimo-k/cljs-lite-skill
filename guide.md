@@ -47,6 +47,9 @@ Search the repo for these patterns (all verified with `core.cljs` line numbers):
 | `vec` | `(or (:key m) [])` | adds 14K empirically (vs 1K for `into` alone) |
 | `clojure.walk` (any fn) | inline tree walker | transitively may pull in `into` etc. |
 | `^boolean LITE_MODE` nested in `merge` | lift to top-level `if` | Closure won't eliminate |
+| `{:keys [a b]}` destructuring | `__destructure_map` calls `assoc` | explicit `(:a m)`, `(:b m)` |
+| `(filter f (keys m))` / `comp` on maps | LazySeq, comp, KeySeq, RSeq pulled in | `reduce-kv` |
+| `{variable-key value}` map literal | emits `HashMapLite$fromArrays` | `(cond-> {} variable-key (-assoc variable-key value))` |
 
 **Functions confirmed safe (protocol-only, &lt;2K impact each):** `into`, `mapv`, `conj!`, `assoc!`, `transient`, `persistent!` — these dispatch through protocols the lite types stub out with identity no-ops. No direct persistent type references.
 
@@ -1183,8 +1186,8 @@ These use non-leaking protocols (`ICollection`, `IAssociative`, `ILookup`, `ISeq
 | `empty` | `IEmptyableCollection` | — |
 | `volatile!`, `vreset!` | `IVolatile` | — |
 | `into-array` | JS Array `.push` | 559 |
-| `reduce-kv` | `IKVReduce` | — |
-| `select-keys` | `ILookup` + `IAssociative` | — |
+| `reduce-kv` | `IKVReduce` — preferred over `(map/filter (keys m))` | — |
+| `select-keys` | `ILookup` + `assoc` 3-arity (already a DCE root via MapEntry) | — |
 | `contains?`, `find` | `ILookup` | — |
 | `vector` (lite-mode) | rewritten to `vector-lite` | lite.cljc:16 |
 | `[]`, `{}`, `#{}` literals | emit-time lite dispatch | compiler.cljc:567-629 |

@@ -162,8 +162,8 @@ locate a symbol's line/character before calling `refs`. Key gotcha: **use broad 
 TypeScript LSP indexes top-level JS names, not sub-string fragments.
 
 `bb lite.bb trace <symbol-name> [label]` follows the call chain from a symbol back to
-userland entry points via the source map. Pass the ClojureScript dotted name
-(`cljs.core/pr-writer`, not the mangled form). Returns empty output when:
+userland entry points via the source map. Pass the **pseudo-name** (dollar-sign format:
+`$cljs$core$assoc$`, NOT the dotted name `cljs.core/assoc`). Returns empty output when:
 - The symbol has no callers in userland (everything is within core/library code)
 - The path only goes through `[DCE-root]` (the symbol is referenced by a live root, not
   by any user function)
@@ -258,6 +258,12 @@ about functions not explicitly listed:
 | `(prn x)` | IPrintWithWriter: calls `pr-writer-impl` [10643] | `(js/console.log x)` |
 | `(println x)` | IPrintWithWriter: calls `pr-writer-impl` [10629] | `(js/console.log (str x))` |
 | `(vec coll)` | direct ref: `vec-lite`'s else-branch leaks | `(or (:key m) [])` or `[]` literal |
+| `{:keys [a b c]}` destructuring | expands to `__destructure_map` which calls `assoc` | `(:a m)`, `(:b m)`, `(:c m)` |
+| `(filter f (keys m))` / `(comp ...)` on maps | pulls in LazySeq, comp, KeySeq, RSeq | `(reduce-kv (fn [acc k v] ...) init m)` |
+| `{variable-key value}` map literal | emits `HashMapLite$fromArrays` at runtime | `(cond-> {} variable-key (-assoc variable-key value))` |
+
+**`assoc` 3-arity:** kept alive by `MapEntry`'s `IAssociative._assoc` (DCE root in CLJS
+compiler) — unavoidable without patching CLJS. The variadic arity IS DCE'd if never called.
 
 ### ✅ Safe — protocol dispatch only, no persistent type references
 
@@ -270,7 +276,8 @@ persistent-type implementations from the `extend-protocol` block since they're n
 | `into`, `mapv` | `IEditableCollection` dispatch; lite types stub transient with identity |
 | `conj`, `conj!`, `assoc`, `assoc!`, `dissoc` | protocol dispatch |
 | `get`, `get-in`, `find`, `contains?` | `ILookup` |
-| `update`, `assoc-in`, `merge`, `select-keys` | `IAssociative` |
+| `update`, `assoc-in`, `merge`, `select-keys` | `IAssociative` / `ILookup` |
+| `reduce-kv` | `IKVReduce` — preferred over `(map/filter (keys m))` patterns |
 | `map`, `filter`, `reduce`, `run!` | `ISeq` / `ISeqable` |
 | `first`, `rest`, `next`, `seq` | `ISeq` |
 | `keys`, `vals`, `count`, `empty` | protocols |
