@@ -171,6 +171,46 @@ userland entry points via the source map. Pass the **pseudo-name** (dollar-sign 
 In those cases, fall back to `sym` + `refs` to manually walk the call graph in the diag
 artifact.
 
+### Step 2e — Empirical name inventory
+
+```bash
+bb lite.bb names [label]
+# e.g.: bb lite.bb names advanced
+```
+
+Dumps every pseudo-name from the diag slot — the **empirical ground truth** of what survived
+DCE. Use this at any stage of the loop (dirty or clean) to find unexpected survivors and
+prioritize what to investigate.
+
+**This is the right tool when the user asks "what can we shave off?" or "what's still in
+the build?"** Do NOT grep Clojure source for potential violations — that shows what *might*
+be called, not what *is* in the artifact. Start from names and trace backward.
+
+Filter pattern for surprising core survivors:
+```bash
+bb lite.bb names [label] | grep '^\$cljs\$core\$[a-z]'
+```
+
+This shows all lower-case `cljs.core` functions that survived DCE. Any name here that
+isn't on the "✅ Safe" table below is a candidate to investigate.
+
+**Workflow: names → trace → fix**
+
+1. Run `names` and filter for `cljs.core` functions you don't recognize or expect.
+2. For each surprise, run `trace <pseudo-name>` to follow the call chain back to userland:
+   ```bash
+   bb lite.bb trace '$cljs$core$comp$'
+   ```
+3. If `trace` returns empty (the reference is a DCE root, not a userland call), use
+   `sym` + LSP `refs` to walk the call graph manually (see `lsp.md` and Step 2d above).
+4. Once you know the source, apply a fix from the banned/safe tables and rebuild.
+
+**Key insight:** `check` tells you about *known* problematic names (leaked types, banned
+functions list). `names` tells you about *everything* — including unknown survivors,
+protocol infrastructure pulled in by indirect paths, and functions you didn't know were
+expensive. The two commands are complementary; `check` is the quick pass, `names` is the
+full audit.
+
 ---
 
 ### Step 3 — Fix
@@ -391,6 +431,7 @@ Clojure-readable output (but note: `pr-str` pulls in the printer).
 | `lite.bb` | Standalone diagnostic script |
 | `types.md` | Exact data structure implementation reference |
 | `guide.md` | Deep reference with core.cljs line numbers |
+| `lsp.md` | TypeScript LSP setup and call-graph tracing reference |
 | `setup.md` | How to add diagnostic build to a project |
 | `.cljs-lite-skill/<label>-<n>/` | Measure slot — production-equivalent size + `report.html` |
 | `.cljs-lite-skill/diag-<label>-<n>/` | Diagnostic slot — pseudo-names, readable names |
