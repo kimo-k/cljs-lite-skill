@@ -8,10 +8,14 @@
 ;;   check [label]                      analyze slot for label (default: advanced)
 ;;   diff  <a> <b>                      compare two labels: size from measure, analysis from diag
 ;;   report [label]                     post-DCE bytes per source from measure slot's report.html
+;;   names [label] [--exp <n>]          dump all pseudo-names from diag slot
+;;   sym   <query> [label]              workspace/symbol search in diag artifact via TypeScript LSP
+;;   refs  <line> <char> [label]        find references at position in diag artifact via LSP
+;;   trace <symbol-name> [label]        trace callers back to userland CLJS entry points
 ;;
 ;; :cljs-lite-skill/build is the single fixed build key. Both runs use it:
 ;;   measure: --config-merge {:output-dir "..."}
-;;   diag:    --config-merge {:output-dir "..."} --debug  (shadow-cljs --debug enables :pseudo-names + :pretty-print)
+;;   diag:    --config-merge {:output-dir "..." :compiler-options {:source-map true :pseudo-names true}}
 ;;
 ;; State is tracked in .cljs-lite-skill/latest.edn:
 ;;   {:latest 2
@@ -111,6 +115,8 @@
     (read-string (slurp "shadow-cljs.edn"))))
 
 (defn has-lite-mode? [b]
+  ;; tree-seq needed: :lite-mode can appear at multiple nesting levels
+  ;; (:release :compiler-options, :dev :compiler-options, top-level, etc.)
   (some #{true} (map :lite-mode (tree-seq map? vals b))))
 
 (defn browser-builds []
@@ -491,10 +497,9 @@
 ;; ---- commands ----
 
 (defn check-path [tool]
-  (let [result (jsh/sh "which" tool)]
-    (if (zero? (:exit result))
-      (println (str "  " tool "  (ok)  " (str/trim (:out result))))
-      (println (str "  " tool "  MISSING")))))
+  (if-let [path (fs/which tool)]
+    (println (str "  " tool "  (ok)  " path))
+    (println (str "  " tool "  MISSING"))))
 
 (defn validate! []
   (println "PATH:")
@@ -562,10 +567,10 @@
     (println "No shadow-cljs.edn found.")
     (System/exit 1))
   (let [slot-dir  (str ".cljs-lite-skill/" slot-label)
-        merge-cfg {:output-dir slot-dir}
+        merge-cfg (cond-> {:output-dir slot-dir}
+                    diag? (assoc :compiler-options {:source-map true :pseudo-names true}))
         prefix    (if (seq cmd-prefix) (vec cmd-prefix) ["npx" "shadow-cljs"])
-        cmd       (cond-> (conj prefix "release" "cljs-lite-skill/build" "--config-merge" (pr-str merge-cfg))
-                    diag? (conj "--debug"))]
+        cmd       (conj prefix "release" "cljs-lite-skill/build" "--config-merge" (pr-str merge-cfg))]
     (println (str "  Building -> " slot-dir " ..."))
     (fs/create-dirs slot-dir)
     (apply proc/shell cmd)

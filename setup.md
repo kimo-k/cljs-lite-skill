@@ -78,6 +78,16 @@ bb /path/to/lite.bb check advanced
 
 ---
 
+## 3b. Source root constraint
+
+`lite.bb`'s clj-kondo integration assumes project sources live under `src/`. It
+constructs file paths as `"src/" + <source-relative-path>` and silently skips any
+path that doesn't exist on disk. If your project uses a different source root
+(e.g. `sources/`, `src/cljs/`), kondo violations will not appear in `check` output.
+
+In that case, disable the kondo step by leaving `clj-kondo` off PATH, or edit
+`lite-kondo` in `lite.bb` to adjust the prefix.
+
 ## 4. Add .cljs-lite-skill/ to .gitignore
 
 ```

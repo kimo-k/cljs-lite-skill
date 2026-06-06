@@ -46,7 +46,7 @@ bb lite.bb build advanced [cmd-prefix…]
 `build` always uses the `:cljs-lite-skill/build` key from `shadow-cljs.edn`, running it
 twice via `--config-merge` to redirect output:
 - **Measure**: `--config-merge {:output-dir ".cljs-lite-skill/advanced-<n>"}` — accurate production size
-- **Diag**: same key, adds `:pseudo-names true :source-map true` — readable names for inspection
+- **Diag**: `--config-merge {:output-dir "..." :compiler-options {:source-map true :pseudo-names true}}` — readable names for inspection
 
 **Setting up `:cljs-lite-skill/build`:** If `validate` reports it missing, do **not** just
 paste the auto-generated template blindly. Ask the user which entry point and modules should
@@ -110,6 +110,36 @@ bb lite.bb diff before after
 `diff` looks up both labels in the current experiment (`:latest`). `diff` uses:
 - measure slots (`before-<n>`, `after-<n>`) for accurate brotli size delta
 - diagnostic slots (`diag-before-<n>`, `diag-after-<n>`) for leaked types, banned functions, name count delta
+
+### Step 2c — Per-source byte breakdown
+
+```bash
+bb lite.bb report advanced
+# (default label is advanced, so bare `report` works too)
+```
+
+Parses the `report.html` written into the measure slot during build. Extracts the
+`shadow/build-report` EDN embedded in a `<script>` tag and prints **post-DCE bytes per
+source**, sorted descending. Zero-byte entries are filtered out.
+
+Example output:
+```
+=== report: advanced-5 (post-DCE bytes) ===
+
+source                                                        bytes  type
+------------------------------------------------------------------------
+cljs/core.cljs                                                47302  cljs
+goog/string/stringbuffer.js                                     308  goog
+nextjournal/offworld/demo/main.cljs                             258  cljs [src]
+------------------------------------------------------------------------
+TOTAL                                                         48346
+```
+
+The `type` column shows `cljs`, `goog`, or `?`, with a `[fs-root]` suffix for project
+sources so you can distinguish your code from library code.
+
+Use this when the build is CLEAN but still larger than expected — `check` tells you
+what leaked or what's banned, but `report` tells you which namespace is dominating.
 
 ### Step 2d — Deep inspection with TypeScript LSP
 
@@ -219,44 +249,6 @@ full audit.
 
 Apply replacements from the tables below. Rebuild and re-check until the report shows
 CLEAN with zero banned functions.
-
-### Step 2c — Per-source byte breakdown
-
-```bash
-bb lite.bb report advanced
-# (default label is advanced, so bare `report` works too)
-```
-
-Parses the `report.html` written into the measure slot during build. Extracts the
-`shadow/build-report` EDN embedded in a `<script>` tag and prints **post-DCE bytes per
-source**, sorted descending. Zero-byte entries are filtered out.
-
-Example output:
-```
-=== report: advanced-5 (post-DCE bytes) ===
-
-source                                                        bytes  type
-------------------------------------------------------------------------
-cljs/core.cljs                                                47302  cljs
-goog/string/stringbuffer.js                                     308  goog
-nextjournal/offworld/demo/main.cljs                             258  cljs [src]
-------------------------------------------------------------------------
-TOTAL                                                         48346
-```
-
-The `type` column shows `cljs`, `goog`, or `?`, with a `[fs-root]` suffix for project
-sources so you can distinguish your code from library code.
-
-Use this when the build is CLEAN but still larger than expected — `check` tells you
-what leaked or what's banned, but `report` tells you which namespace is dominating.
-
-### Step 4 — Measure production size
-
-```bash
-bb measure-build
-```
-
-Reports actual brotli size of `main-lite.js`. Target: < 100k. Smaller = better.
 
 ---
 
@@ -445,11 +437,12 @@ literals (StringBuffer is already present as a DCE root). If you need Clojure-re
 
 | File | Purpose |
 |---|---|
-| `lite.bb` | Standalone diagnostic script |
+| `lite.bb` | Standalone diagnostic script (`validate`, `build`, `check`, `diff`, `report`, `names`, `sym`, `refs`, `trace`) |
 | `types.md` | Exact data structure implementation reference |
 | `guide.md` | Deep reference with core.cljs line numbers |
+| `ssr.md` | SSR + lazy ESM CSR split-build pattern |
 | `lsp.md` | TypeScript LSP setup and call-graph tracing reference |
 | `setup.md` | How to add diagnostic build to a project |
 | `.cljs-lite-skill/<label>-<n>/` | Measure slot — production-equivalent size + `report.html` |
-| `.cljs-lite-skill/diag-<label>-<n>/` | Diagnostic slot — pseudo-names, readable names |
+| `.cljs-lite-skill/diag-<label>-<n>/` | Diagnostic slot — pseudo-names + source-map, readable names |
 | `.cljs-lite-skill/latest.edn` | State file: experiment history and current `:latest` |
