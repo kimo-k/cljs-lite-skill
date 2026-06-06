@@ -35,18 +35,24 @@ rebuild before checking. Do not re-run `check` on stale artifacts.
 ### Step 1 — Build
 
 ```bash
-# First, see what builds are available:
+# Check that :cljs-lite-skill/build exists in shadow-cljs.edn:
 bb lite.bb validate
 
-# Build both measure + diagnostic slots in one command:
-bb lite.bb build advanced <build-name> [cmd-prefix…]
-# e.g.: bb lite.bb build advanced app clojure -M:demo:shadow
+# Build both slots:
+bb lite.bb build advanced [cmd-prefix…]
+# e.g.: bb lite.bb build advanced clojure -M:demo:shadow
 ```
 
-Each `build` call creates a new experiment (increments `:latest` in `latest.edn`) and
-writes two slots:
-- `.cljs-lite-skill/advanced-<n>/` — measure build: no pseudo-names, accurate production size
-- `.cljs-lite-skill/diag-advanced-<n>/` — diagnostic build: pseudo-names + source-map, readable names
+`build` always uses the `:cljs-lite-skill/build` key from `shadow-cljs.edn`, running it
+twice via `--config-merge` to redirect output:
+- **Measure**: `--config-merge {:output-dir ".cljs-lite-skill/advanced-<n>"}` — accurate production size
+- **Diag**: same key, adds `:pseudo-names true :source-map true` — readable names for inspection
+
+**Setting up `:cljs-lite-skill/build`:** If `validate` reports it missing, do **not** just
+paste the auto-generated template blindly. Ask the user which entry point and modules should
+be measured — the template is derived from the first available browser build and may not
+reflect what they actually want to optimize. Once the measure config is agreed on, the diag
+run is automatic (same build, extra compiler options injected at runtime).
 
 State is tracked in `.cljs-lite-skill/latest.edn`:
 ```edn
@@ -54,13 +60,9 @@ State is tracked in `.cljs-lite-skill/latest.edn`:
  1 {:advanced {:measure "advanced-1" :diag "diag-advanced-1"}}}
 ```
 
-Compiler options (`:lite-mode`, `:elide-to-string`, `:pseudo-names`, `:source-map`) are
-injected via `--config-merge` at build time. **Do not tell users to add these to
-`shadow-cljs.edn`** — the build target does not need them and `lite.bb` handles everything.
-
 **Two slots, two purposes — never mix them:**
-- **Size** → always from the measure slot (`<label>-<n>/`). The diag slot is 5-10× larger due to pseudo-names and means nothing.
-- **Inspection** (what's in the build, leaked types, banned functions, reading names) → always from the diag slot (`diag-<label>-<n>/`). The measure slot has fully mangled names that are unreadable.
+- **Size** → always from the measure slot (`<label>-<n>/`). The diag slot is 5-10× larger due to pseudo-names and means nothing for size.
+- **Inspection** (leaked types, banned functions, readable names) → always from the diag slot (`diag-<label>-<n>/`). The measure slot has fully mangled names.
 
 `check` and `diff` handle this automatically. If you ever read the artifact directly, use the diag slot.
 
@@ -98,10 +100,10 @@ describe what changed.
 To compare two builds within the same experiment, pass `--exp <n>` to group them:
 
 ```bash
-bb lite.bb build before <build-name> [cmd-prefix…]
+bb lite.bb build before [cmd-prefix…]
 # note the experiment number printed, e.g. [exp 3]
 # ... make changes ...
-bb lite.bb build after <build-name> --exp 3 [cmd-prefix…]
+bb lite.bb build after --exp 3 [cmd-prefix…]
 bb lite.bb diff before after
 ```
 
@@ -406,11 +408,26 @@ Full details in `types.md`. Key points for optimization:
 
 ---
 
+## Estimated Bundle Size Costs
+
+All figures measured empirically on minimal builds. ⚠️ Real-world apps vary.
+
+| Addition | brotli delta | Notes |
+|---|---|---|
+| First `{}` or `[]` literal — ObjMap/VectorLite baseline | ~6k | One-time cost; unavoidable in any lite build. Includes `goog/string/stringbuffer.js` (302 bytes) as a DCE root from ObjMap/VectorLite infrastructure. |
+| `str` (any arity, any args) | +0 | StringBuffer already present in the baseline. Size-safe. Only concern is correctness (returns `"[object Object]"` on lite types). |
+| `pr-str`, `prn`, `println`, `ex-info` | ~+5k | Full printer chain: `pr-writer-impl`, `StringBufferWriter`, all `IPrintWithWriter` impls. Cost paid once even if all four are used. |
+| `clj->js` | ~+500 bytes | Pulls in `IEncodeJS` → `key->js` → `pr-writer-impl`. Cheaper if printer chain already present. ⚠️ |
+
+---
+
 ## Common Pitfalls
 
 **`(str coll)` returns JS default** — with `:elide-to-string`, `toString` is stripped from
-all lite types. `(str {:a 1})` returns `"[object Object]"`. Use `(pr-str coll)` if you need
-Clojure-readable output (but note: `pr-str` pulls in the printer).
+all lite types. `(str {:a 1})` returns `"[object Object]"`. This is a **correctness** concern,
+not a size concern — `str` itself adds zero bytes to a build that already uses map or vector
+literals (StringBuffer is already present as a DCE root). If you need Clojure-readable output,
+`pr-str` works but costs ~+5k brotli (see Estimated Bundle Size Costs below).
 
 **`vec` still adds ~14k** — even though `vec` is rewritten to `vec-lite` by the compiler,
 `vec-lite`'s else-branch calls `(into [] coll)` which can drag in infrastructure.

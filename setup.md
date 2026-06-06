@@ -1,8 +1,8 @@
 # Lite-Mode Diagnostic Setup
 
-`lite.bb` works against any existing shadow-cljs browser build. No changes to
-`shadow-cljs.edn` are required — all diagnostic options are injected at build time
-via `--config-merge`.
+`lite.bb` needs a single build key, `:cljs-lite-skill/build`, in `shadow-cljs.edn`.
+Both the measure and diagnostic runs use this same key — `lite.bb` redirects output
+and injects diagnostic compiler options at runtime via `--config-merge`.
 
 ---
 
@@ -15,46 +15,71 @@ via `--config-merge`.
 
 ---
 
-## 1. Find a build to target
+## 1. Check what's already there
 
 ```bash
 bb /path/to/lite.bb validate
 ```
 
-Lists all `:browser` target builds in `shadow-cljs.edn`. Pick whichever represents
-your app's main entry point. The tool will inject `:lite-mode`, `:elide-to-string`,
-`:pseudo-names`, and `:source-map` on top of it.
+Reports whether `:cljs-lite-skill/build` exists. If missing, prints a suggested
+template derived from the first available browser build.
+
+**Important:** the auto-derived template is a starting point only. Before adding
+`:cljs-lite-skill/build`, confirm with the user:
+- Which entry point (`init-fn`) should be the root of the build?
+- Should it mirror a multi-module production build, or is a single module enough?
+
+The goal is a build that produces the artifact the user actually wants to optimize.
 
 ---
 
-## 2. Run
+## 2. Add `:cljs-lite-skill/build` to shadow-cljs.edn
+
+For a single-module app:
+
+```edn
+:cljs-lite-skill/build
+{:target     :browser
+ :modules    {:main {:init-fn your.ns/main}}
+ :output-dir "resources/public/js"
+ :build-hooks [(shadow.cljs.build-report/hook)]
+ :release    {:compiler-options {:lite-mode true :elide-to-string true}}}
+```
+
+For a multi-module app, mirror the production build's modules exactly:
+
+```edn
+:cljs-lite-skill/build
+{:target      :browser
+ :modules     {:main {:init-fn your.ns/main}
+               :lazy {:init-fn your.other.ns/start!, :depends-on #{:main}}}
+ :output-dir  "resources/public/js"
+ :build-hooks [(shadow.cljs.build-report/hook)]
+ :release     {:compiler-options {:lite-mode true :elide-to-string true}}}
+```
+
+Note: the diagnostic run uses the same modules. `:pseudo-names true` causes Closure
+to redistribute some symbols across module boundaries, which adds noise to non-root
+modules — but `main.js` still contains all the relevant names for diagnosis.
+
+---
+
+## 3. Build and check
 
 ```bash
-# Build into a labeled slot:
-bb /path/to/lite.bb build latest <build-name> [cmd-prefix…]
+bb /path/to/lite.bb build advanced [cmd-prefix…]
 
 # cmd-prefix is how to invoke shadow-cljs in this project.
 # Default if omitted: npx shadow-cljs
 # For clojure deps projects: clojure -M:<your-aliases>
 
-# Examples:
-bb /path/to/lite.bb build latest app clojure -M:demo:shadow
-bb /path/to/lite.bb build latest app npx shadow-cljs
-
-# Analyse:
-bb /path/to/lite.bb check latest
-
-# A/B comparison:
-bb /path/to/lite.bb build before <build-name> [cmd-prefix…]
-# ... make changes ...
-bb /path/to/lite.bb build after  <build-name> [cmd-prefix…]
-bb /path/to/lite.bb diff before after
+bb /path/to/lite.bb check advanced
 ```
 
 ---
 
-## 3. Add target/ to .gitignore
+## 4. Add .cljs-lite-skill/ to .gitignore
 
 ```
-/target/
+/.cljs-lite-skill/
 ```
