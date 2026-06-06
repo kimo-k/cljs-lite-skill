@@ -11,7 +11,7 @@
 ;;
 ;; :cljs-lite-skill/build is the single fixed build key. Both runs use it:
 ;;   measure: --config-merge {:output-dir "..."}
-;;   diag:    --config-merge {:output-dir "..." :release {:compiler-options {:pseudo-names true :source-map true}}}
+;;   diag:    --config-merge {:output-dir "..."} --debug  (shadow-cljs --debug enables :pseudo-names + :pretty-print)
 ;;
 ;; State is tracked in .cljs-lite-skill/latest.edn:
 ;;   {:latest 2
@@ -109,6 +109,9 @@
 (defn read-shadow-config []
   (when (fs/exists? "shadow-cljs.edn")
     (read-string (slurp "shadow-cljs.edn"))))
+
+(defn has-lite-mode? [b]
+  (some #{true} (map :lite-mode (tree-seq map? vals b))))
 
 (defn browser-builds []
   (when-let [cfg (read-shadow-config)]
@@ -521,9 +524,10 @@
           (println)
           (if has-build?
             (println "  :cljs-lite-skill/build found (ok)")
-            (let [[_ pb] (->> builds
-                               (remove (fn [[k _]] (= (namespace k) "cljs-lite-skill")))
-                               first)
+            (let [candidates (->> builds
+                                   (remove (fn [[k _]] (= (namespace k) "cljs-lite-skill"))))
+                  [_ pb] (or (first (filter (fn [[_ b]] (has-lite-mode? b)) candidates))
+                             (first candidates))
                   mods       (when pb (:modules pb))
                   multi?     (and pb (> (count mods) 1))
                   [root-kw root-mod] (when pb
@@ -558,11 +562,10 @@
     (println "No shadow-cljs.edn found.")
     (System/exit 1))
   (let [slot-dir  (str ".cljs-lite-skill/" slot-label)
-        merge-cfg (cond-> {:output-dir slot-dir}
-                    diag? (assoc-in [:release :compiler-options]
-                                    {:pseudo-names true :source-map true}))
+        merge-cfg {:output-dir slot-dir}
         prefix    (if (seq cmd-prefix) (vec cmd-prefix) ["npx" "shadow-cljs"])
-        cmd       (conj prefix "release" "cljs-lite-skill/build" "--config-merge" (pr-str merge-cfg))]
+        cmd       (cond-> (conj prefix "release" "cljs-lite-skill/build" "--config-merge" (pr-str merge-cfg))
+                    diag? (conj "--debug"))]
     (println (str "  Building -> " slot-dir " ..."))
     (fs/create-dirs slot-dir)
     (apply proc/shell cmd)
