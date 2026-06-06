@@ -2,11 +2,16 @@
 ;; lite.bb -- standalone lite-mode diagnostic tool for ClojureScript projects
 ;;
 ;; Usage: bb /path/to/lite.bb <command> [args...]
-;;   validate                                    list browser builds in shadow-cljs.edn
-;;   build <label> <build> [--exp <n>] [cmd...]   compile both measure + diagnostic slots
-;;   check [label]                               analyze diagnostic slot for label (default: advanced)
-;;   diff  <a> <b>                               compare two labels: size from measure, analysis from diag
-;;   report [label]                              post-DCE bytes per source from measure slot's report.html
+;;   validate                           check for :cljs-lite-skill/build in shadow-cljs.edn
+;;   clean                              remove all slots
+;;   build <label> [--exp <n>] [cmd...] compile measure + diagnostic slots
+;;   check [label]                      analyze slot for label (default: advanced)
+;;   diff  <a> <b>                      compare two labels: size from measure, analysis from diag
+;;   report [label]                     post-DCE bytes per source from measure slot's report.html
+;;
+;; :cljs-lite-skill/build is the single fixed build key. Both runs use it:
+;;   measure: --config-merge {:output-dir "..."}
+;;   diag:    --config-merge {:output-dir "..." :release {:compiler-options {:pseudo-names true :source-map true}}}
 ;;
 ;; State is tracked in .cljs-lite-skill/latest.edn:
 ;;   {:latest 2
@@ -18,7 +23,7 @@
 ;; add a label to an existing experiment instead.
 ;;
 ;; Example:
-;;   bb ~/cljs-lite-skill/lite.bb build advanced app clojure -M:demo:shadow
+;;   bb ~/cljs-lite-skill/lite.bb build advanced clojure -M:demo:shadow
 
 (ns lite
   (:require [babashka.fs :as fs]
@@ -64,17 +69,6 @@
 
 (def +dirty-pattern+ (re-pattern "Persistent|ChunkedSeq|ChunkedCons"))
 
-(def +diag-build-opts
-  '{:compiler-options {:lite-mode       true
-                      :elide-to-string true
-                      :pseudo-names    true
-                      :source-map      true}})
-
-(def +measure-build-opts
-  '{:compiler-options {:lite-mode       true
-                       :elide-to-string true}
-    :build-hooks
-    [(shadow.cljs.build-report/hook)]})
 
 ;; ---- state ----
 
@@ -506,30 +500,69 @@
   (if-not (fs/exists? "shadow-cljs.edn")
     (do (println "ERROR: No shadow-cljs.edn found in current directory.")
         (System/exit 1))
-    (let [builds (browser-builds)]
+    (let [builds    (browser-builds)
+          build-map (into {} builds)
+          has-build? (contains? build-map :cljs-lite-skill/build)]
       (if (empty? builds)
         (do (println "No :browser target builds found in shadow-cljs.edn.")
             (System/exit 1))
-        (do (println "Available builds:")
-            (doseq [[k b] builds]
-              (let [mod  (-> b :modules first key name)
-                    opts (get-in b [:release :compiler-options])]
-                (println (str "  " (name k) "  (module: " mod ")"
-                              (when (:lite-mode opts) "  :lite-mode (ok)")
-                              (when (:elide-to-string opts) "  :elide-to-string (ok)")))))
-            (println)
-            (println "Usage: bb lite.bb build <label> <build-name> [--exp <n>] [cmd-prefix...]")
-            (println "  cmd-prefix defaults to: clojure -M -m shadow.cljs.devtools.cli")
-            (println "  example:  bb lite.bb build advanced app clojure -M:demo:shadow"))))))
+        (do
+          (println "Available builds:")
+          (doseq [[k b] builds]
+            (let [kstr (if (namespace k) (str (namespace k) "/" (name k)) (name k))
+                  mods (keys (:modules b))
+                  mod-str (if (= 1 (count mods))
+                            (str "(module: " (name (first mods)) ")")
+                            (str "(modules: " (str/join ", " (map name mods)) ")"))
+                  opts (get-in b [:release :compiler-options])]
+              (println (str "  " kstr "  " mod-str
+                            (when (:lite-mode opts) "  :lite-mode (ok)")
+                            (when (:elide-to-string opts) "  :elide-to-string (ok)")))))
+          (println)
+          (if has-build?
+            (println "  :cljs-lite-skill/build found (ok)")
+            (let [[_ pb] (->> builds
+                               (remove (fn [[k _]] (= (namespace k) "cljs-lite-skill")))
+                               first)
+                  mods       (when pb (:modules pb))
+                  multi?     (and pb (> (count mods) 1))
+                  [root-kw root-mod] (when pb
+                                       (if multi?
+                                         (->> mods
+                                              (filter (fn [[_ m]] (empty? (:depends-on m))))
+                                              first)
+                                         (first mods)))]
+              (println "MISSING: :cljs-lite-skill/build not found in shadow-cljs.edn")
+              (println)
+              (println "NOTE: Before adding this build, confirm with the user which entry point")
+              (println "and modules should be measured. The template below is auto-derived from")
+              (println "the first available browser build -- verify it matches what you need.")
+              (println)
+              (println "Suggested addition to shadow-cljs.edn :builds:")
+              (println)
+              (println "  :cljs-lite-skill/build")
+              (println "  {:target      :browser")
+              (if multi?
+                (println (str "   :modules     " (pr-str mods)))
+                (println (str "   :modules     {" (pr-str root-kw) " {:init-fn " (pr-str (:init-fn root-mod)) "}}")))
+              (println "   :output-dir  \"resources/public/js\"")
+              (println "   :build-hooks [(shadow.cljs.build-report/hook)]")
+              (println "   :release     {:compiler-options {:lite-mode true :elide-to-string true}}}")
+              (println)))
+          (println "Next: bb lite.bb build <label> [--exp <n>] [cmd-prefix...]")
+          (println "  cmd-prefix defaults to: npx shadow-cljs")
+          (println "  example:  bb lite.bb build advanced clojure -M:demo:shadow"))))))
 
-(defn run-build! [slot-label build-opts build-name cmd-prefix]
+(defn run-build! [slot-label diag? cmd-prefix]
   (when-not (fs/exists? "shadow-cljs.edn")
     (println "No shadow-cljs.edn found.")
     (System/exit 1))
   (let [slot-dir  (str ".cljs-lite-skill/" slot-label)
-        merge-cfg (merge build-opts {:output-dir slot-dir})
+        merge-cfg (cond-> {:output-dir slot-dir}
+                    diag? (assoc-in [:release :compiler-options]
+                                    {:pseudo-names true :source-map true}))
         prefix    (if (seq cmd-prefix) (vec cmd-prefix) ["npx" "shadow-cljs"])
-        cmd       (conj prefix "release" build-name "--config-merge" (pr-str merge-cfg))]
+        cmd       (conj prefix "release" "cljs-lite-skill/build" "--config-merge" (pr-str merge-cfg))]
     (println (str "  Building -> " slot-dir " ..."))
     (fs/create-dirs slot-dir)
     (apply proc/shell cmd)
@@ -547,16 +580,16 @@
         (println "Cleaned .cljs-lite-skill/"))
     (println "Nothing to clean.")))
 
-(defn build! [label build-name exp-num cmd-prefix]
+(defn build! [label exp-num cmd-prefix]
   (let [state        (read-state)
         n            (or exp-num (inc (:latest state)))
         measure-slot (str label "-" n)
         diag-slot    (str "diag-" label "-" n)]
-    (println (str "Building " build-name " [exp " n "] ..."))
+    (println (str "Building [exp " n "] ..."))
     (println "  [measure]")
-    (run-build! measure-slot +measure-build-opts build-name cmd-prefix)
+    (run-build! measure-slot false cmd-prefix)
     (println "  [diagnostic]")
-    (run-build! diag-slot +diag-build-opts build-name cmd-prefix)
+    (run-build! diag-slot true cmd-prefix)
     (write-state (-> state
                      (assoc :latest n)
                      (assoc-in [n (keyword label)] {:measure measure-slot :diag diag-slot})))
@@ -723,19 +756,18 @@
         args'   (if (>= exp-idx 0)
                   (into (vec (take exp-idx args)) (drop (+ exp-idx 2) args))
                   (vec args))
-        [label build-name & cmd-prefix] args']
-    (when-not build-name
-      (println "Usage: bb lite.bb build <label> <build-name> [--exp <n>] [cmd-prefix...]")
-      (println "Run 'validate' to see available builds.")
+        [label & cmd-prefix] args']
+    (when-not label
+      (println "Usage: bb lite.bb build <label> [--exp <n>] [cmd-prefix...]")
       (System/exit 1))
-    [label build-name exp-num cmd-prefix]))
+    [label exp-num cmd-prefix]))
 
 (let [[cmd & args] *command-line-args*]
   (case cmd
     "validate" (validate!)
     "clean"    (clean!)
-    "build"    (let [[label build-name exp-num cmd-prefix] (parse-build-args args)]
-                 (build! label build-name exp-num cmd-prefix))
+    "build"    (let [[label exp-num cmd-prefix] (parse-build-args args)]
+                 (build! label exp-num cmd-prefix))
     "check"    (check! (or (first args) "advanced"))
     "diff"     (diff! (first args) (second args))
     "names"    (let [[label & rest] args
@@ -761,9 +793,9 @@
                              (Integer/parseInt line)
                              (Integer/parseInt char)))
     (println "Usage: bb lite.bb <command> [args...]
-  validate                                   list available browser builds
+  validate                                   check for :cljs-lite-skill/build in shadow-cljs.edn
   clean                                      remove all slots (.cljs-lite-skill/)
-  build <label> <build> [--exp <n>] [cmd...]  compile measure + diagnostic slots
+  build <label> [--exp <n>] [cmd...]         compile measure + diagnostic slots
   check [label]                              analyze diagnostic slot for label (default: advanced)
   diff  <a> <b>                              compare two labels (use label@N for cross-experiment)
   names [label] [--exp <n>]                 dump all pseudo-names from diag slot, one per line
