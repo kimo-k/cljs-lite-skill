@@ -549,7 +549,7 @@
               (if multi?
                 (println (str "   :modules     " (pr-str mods)))
                 (println (str "   :modules     {" (pr-str root-kw) " {:init-fn " (pr-str (:init-fn root-mod)) "}}")))
-              (println "   :output-dir  \"resources/public/js\"")
+              (println "   :output-dir  \".cljs-lite-skill/manual\"")
               (println "   :build-hooks [(shadow.cljs.build-report/hook)]")
               (println "   :release     {:compiler-options {:lite-mode true :elide-to-string true}}}")
               (println)))
