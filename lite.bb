@@ -1,9 +1,9 @@
 #!/usr/bin/env bb
-;; lite.bb — standalone lite-mode diagnostic tool for ClojureScript projects
+;; lite.bb -- standalone lite-mode diagnostic tool for ClojureScript projects
 ;;
 ;; Usage: bb /path/to/lite.bb <command> [args...]
 ;;   validate                                    list browser builds in shadow-cljs.edn
-;;   build <label> <build> [--exp <n>] [cmd…]   compile both measure + diagnostic slots
+;;   build <label> <build> [--exp <n>] [cmd...]   compile both measure + diagnostic slots
 ;;   check [label]                               analyze diagnostic slot for label (default: advanced)
 ;;   diff  <a> <b>                               compare two labels: size from measure, analysis from diag
 ;;   report [label]                              post-DCE bytes per source from measure slot's report.html
@@ -97,7 +97,7 @@
          n     (or exp-num (:latest state))
          slots (get-in state [n (keyword label)])]
      (when-not slots
-       (println (str "ERROR: no slot for label '" label "' in experiment " n " — run 'build' first."))
+       (println (str "ERROR: no slot for label '" label "' in experiment " n " -- run 'build' first."))
        (System/exit 1))
      slots)))
 
@@ -183,7 +183,7 @@
       (let [b (.read is)]
         (cond
           (= b -1)  (when (pos? (.size out)) (.toString out "UTF-8"))
-          (= b 13)  (let [b2 (.read is)]  ; \r — consume the following \n
+          (= b 13)  (let [b2 (.read is)]  ; \r -- consume the following \n
                       (if (= b2 10)
                         (.toString out "UTF-8")
                         (do (.write out b)
@@ -273,12 +273,12 @@
   (let [{:keys [diag]} (get-slots label)
         js-path (first (fs/glob (str ".cljs-lite-skill/" diag) "*.js"))]
     (when-not js-path
-      (println (str "No artifact in diag slot '" diag "' — run 'build' first."))
+      (println (str "No artifact in diag slot '" diag "' -- run 'build' first."))
       (System/exit 1))
     (str js-path)))
 
 (defn lsp-sym! [label query]
-  (println (str "workspace/symbol " (pr-str query) " [" label "] …"))
+  (println (str "workspace/symbol " (pr-str query) " [" label "] ..."))
   (with-lsp-client (diag-js-path label)
     (fn [{:keys [req! drain! uri]}]
       (let [id  (req! "workspace/symbol" {:query query})
@@ -447,7 +447,7 @@
                   ol     (second origin)]
               (cond
                 (trace-userland? src)
-                (println (str ind caller "  → " src ":" ol "  [USERLAND]"))
+                (println (str ind caller "  -> " src ":" ol "  [USERLAND]"))
 
                 (trace-terminal? caller)
                 (println (str ind caller "  [terminal]  lines=" lines))
@@ -460,9 +460,9 @@
   (let [js-path (diag-js-path label)
         sm-path (str js-path ".map")]
     (when-not (fs/exists? sm-path)
-      (println (str "No source map at " sm-path " — rebuild with :source-map true"))
+      (println (str "No source map at " sm-path " -- rebuild with :source-map true"))
       (System/exit 1))
-    (println (str "Tracing userland paths to " (pr-str query) " [" label "] …\n"))
+    (println (str "Tracing userland paths to " (pr-str query) " [" label "] ...\n"))
     (with-lsp-client js-path
       (fn [{:keys [req! drain! uri]}]
         (let [ds-id  (req! "textDocument/documentSymbol" {:textDocument {:uri uri}})
@@ -474,7 +474,7 @@
           (do-trace query flat text lidx sm-idx (atom #{}) 0))))))
 
 (defn lsp-refs! [label line char]
-  (println (str "textDocument/references line=" line " char=" char " [" label "] …"))
+  (println (str "textDocument/references line=" line " char=" char " [" label "] ..."))
   (with-lsp-client (diag-js-path label)
     (fn [{:keys [req! drain! uri]}]
       (let [id  (req! "textDocument/references"
@@ -496,7 +496,7 @@
 (defn check-path [tool]
   (let [result (jsh/sh "which" tool)]
     (if (zero? (:exit result))
-      (println (str "  " tool "  ✓  " (str/trim (:out result))))
+      (println (str "  " tool "  (ok)  " (str/trim (:out result))))
       (println (str "  " tool "  MISSING")))))
 
 (defn validate! []
@@ -515,10 +515,10 @@
               (let [mod  (-> b :modules first key name)
                     opts (get-in b [:release :compiler-options])]
                 (println (str "  " (name k) "  (module: " mod ")"
-                              (when (:lite-mode opts) "  :lite-mode ✓")
-                              (when (:elide-to-string opts) "  :elide-to-string ✓")))))
+                              (when (:lite-mode opts) "  :lite-mode (ok)")
+                              (when (:elide-to-string opts) "  :elide-to-string (ok)")))))
             (println)
-            (println "Usage: bb lite.bb build <label> <build-name> [--exp <n>] [cmd-prefix…]")
+            (println "Usage: bb lite.bb build <label> <build-name> [--exp <n>] [cmd-prefix...]")
             (println "  cmd-prefix defaults to: clojure -M -m shadow.cljs.devtools.cli")
             (println "  example:  bb lite.bb build advanced app clojure -M:demo:shadow"))))))
 
@@ -530,7 +530,7 @@
         merge-cfg (merge build-opts {:output-dir slot-dir})
         prefix    (if (seq cmd-prefix) (vec cmd-prefix) ["npx" "shadow-cljs"])
         cmd       (conj prefix "release" build-name "--config-merge" (pr-str merge-cfg))]
-    (println (str "  Building → " slot-dir " …"))
+    (println (str "  Building -> " slot-dir " ..."))
     (fs/create-dirs slot-dir)
     (apply proc/shell cmd)
     (doseq [js (fs/glob slot-dir "*.js")]
@@ -552,7 +552,7 @@
         n            (or exp-num (inc (:latest state)))
         measure-slot (str label "-" n)
         diag-slot    (str "diag-" label "-" n)]
-    (println (str "Building " build-name " [exp " n "] …"))
+    (println (str "Building " build-name " [exp " n "] ..."))
     (println "  [measure]")
     (run-build! measure-slot +measure-build-opts build-name cmd-prefix)
     (println "  [diagnostic]")
@@ -569,7 +569,7 @@
         js-path  (first (fs/glob slot-dir "*.js"))
         map-path (first (fs/glob slot-dir "*.js.map"))]
     (when-not (and js-path (fs/exists? js-path))
-      (println (str "No artifact in slot '" slot-label "' — run 'build' first."))
+      (println (str "No artifact in slot '" slot-label "' -- run 'build' first."))
       (System/exit 1))
     (let [js    (slurp (str js-path))
           names (extract-names js)
@@ -589,22 +589,22 @@
   (when br-path (print (str " | " (size-kb br-path) " brotli")))
   (println "\n")
   (if (empty? leaked)
-    (println "CLEAN — no Persistent/Chunked types\n")
-    (do (println (str "DIRTY — " (count leaked) " leaked type(s):"))
+    (println "CLEAN -- no Persistent/Chunked types\n")
+    (do (println (str "DIRTY -- " (count leaked) " leaked type(s):"))
         (run! (fn [n] (println (str "  " n))) leaked)
         (println)))
   (when (seq found-banned)
     (println "Banned functions in artifact:")
     (doseq [[k fn-name] found-banned]
       (println (str "  " k))
-      (println (str "    → replace with: " (get +banned-fns+ fn-name "?"))))
+      (println (str "    -> replace with: " (get +banned-fns+ fn-name "?"))))
     (println))
   (when (seq violations)
     (println "Source violations (clj-kondo):")
     (doseq [[file hits] (->> violations (group-by :file) (sort-by key))]
       (println (str "  " file))
       (doseq [{:keys [line col fn-name]} hits]
-        (println (str "    :" line ":" col "  (" fn-name ")  → "
+        (println (str "    :" line ":" col "  (" fn-name ")  -> "
                       (get +banned-fns+ fn-name "?")))))
     (println))
   (println (str "Names: " (count names))))
@@ -638,18 +638,18 @@
         measure-b (analyze-slot (:measure slots-b))
         diag-a    (analyze-slot (:diag slots-a))
         diag-b    (analyze-slot (:diag slots-b))]
-    (println (str "\n=== diff: " label-a (when exp-a (str "@" exp-a)) " → " label-b (when exp-b (str "@" exp-b)) " ===\n"))
+    (println (str "\n=== diff: " label-a (when exp-a (str "@" exp-a)) " -> " label-b (when exp-b (str "@" exp-b)) " ===\n"))
     ;; size from measure slots
     (let [sa (fs/size (:js-path measure-a))
           sb (fs/size (:js-path measure-b))
           d  (- sb sa)]
-      (print (str "JS: " (size-kb (:js-path measure-a)) " → " (size-kb (:js-path measure-b))
+      (print (str "JS: " (size-kb (:js-path measure-a)) " -> " (size-kb (:js-path measure-b))
                   " (" (if (neg? d) "-" "+") (int (/ (Math/abs d) 1024)) "k)"))
       (when (and (:br-path measure-a) (:br-path measure-b))
         (let [bra (fs/size (:br-path measure-a))
               brb (fs/size (:br-path measure-b))
               bd  (- brb bra)]
-          (print (str " | brotli: " (size-kb (:br-path measure-a)) " → " (size-kb (:br-path measure-b))
+          (print (str " | brotli: " (size-kb (:br-path measure-a)) " -> " (size-kb (:br-path measure-b))
                       " (" (if (neg? bd) "-" "+") (int (/ (Math/abs bd) 1024)) "k)"))))
       (println))
     ;; leaked types from diag slots
@@ -692,7 +692,7 @@
   (let [{:keys [measure]} (get-slots label)
         html-path (str ".cljs-lite-skill/" measure "/report.html")]
     (when-not (fs/exists? html-path)
-      (println (str "No report.html in " measure " — rebuild first (measure builds write the report)."))
+      (println (str "No report.html in " measure " -- rebuild first (measure builds write the report)."))
       (System/exit 1))
     (let [data      (parse-report-edn html-path)
           module    (first (:build-modules data))
@@ -725,7 +725,7 @@
                   (vec args))
         [label build-name & cmd-prefix] args']
     (when-not build-name
-      (println "Usage: bb lite.bb build <label> <build-name> [--exp <n>] [cmd-prefix…]")
+      (println "Usage: bb lite.bb build <label> <build-name> [--exp <n>] [cmd-prefix...]")
       (println "Run 'validate' to see available builds.")
       (System/exit 1))
     [label build-name exp-num cmd-prefix]))
@@ -763,7 +763,7 @@
     (println "Usage: bb lite.bb <command> [args...]
   validate                                   list available browser builds
   clean                                      remove all slots (.cljs-lite-skill/)
-  build <label> <build> [--exp <n>] [cmd…]  compile measure + diagnostic slots
+  build <label> <build> [--exp <n>] [cmd...]  compile measure + diagnostic slots
   check [label]                              analyze diagnostic slot for label (default: advanced)
   diff  <a> <b>                              compare two labels (use label@N for cross-experiment)
   names [label] [--exp <n>]                 dump all pseudo-names from diag slot, one per line
